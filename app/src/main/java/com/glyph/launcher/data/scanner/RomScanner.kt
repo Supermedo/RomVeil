@@ -2,178 +2,167 @@ package com.glyph.launcher.data.scanner
 
 import android.content.Context
 import android.net.Uri
-import androidx.documentfile.provider.DocumentFile
+import android.provider.DocumentsContract
+import android.provider.DocumentsContract.Document
+import android.util.Log
 import com.glyph.launcher.data.local.entity.GameEntity
 import com.glyph.launcher.domain.model.Platform
 import com.glyph.launcher.util.HashUtil
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import javax.inject.Inject
 import javax.inject.Singleton
 
 /**
- * Scans a user-selected directory tree (via SAF) to discover ROM files.
- * Supports both auto-detect mode and forced platform mode (per-folder assignment).
+ * Scans a user-selected folder tree (Storage Access Framework) for ROM files.
+ *
+ * Uses one `DocumentsContract` query per folder instead of `DocumentFile.listFiles()`
+ * (which makes several IPC calls per file), so large libraries scan much faster.
+ *
+ * Two modes:
+ *  - forced platform: every file with one of that platform's extensions belongs to it
+ *  - auto-detect: the platform comes from the extension, or from the nearest folder name
+ *    ("SNES", "PS1", "Mega Drive"…) when the extension is shared (.zip, .iso, .cue…)
  */
 @Singleton
 class RomScanner @Inject constructor(
     @ApplicationContext private val context: Context
 ) {
-    companion object {
-        private const val TAG = "RomScanner"
-    }
-
     data class ScanResult(
         val discovered: List<GameEntity>,
         val skippedCount: Int,
-        val totalScanned: Int
+        val totalScanned: Int,
+        /** URIs of every file that is present on disk (added or not). */
+        val seenUris: Set<String>,
+        /** False if some folder could not be read; callers must not prune missing games then. */
+        val completed: Boolean
     )
 
-    /**
-     * Recursively scan a SAF directory tree for ROM files.
-     *
-     * @param rootUri The URI returned from ACTION_OPEN_DOCUMENT_TREE
-     * @param forcePlatform If non-null, ALL files with valid extensions in this folder
-     *                      are assigned to this platform (no guessing)
-     * @param existingUris Set of file URIs already in the database (to skip duplicates)
-     * @param onProgress Callback with (scannedSoFar, currentFileName)
-     */
+    private class Entry(val docId: String, val name: String, val isDir: Boolean)
+
     suspend fun scan(
         rootUri: Uri,
         forcePlatform: Platform? = null,
         existingUris: Set<String> = emptySet(),
-        onProgress: ((Int, String) -> Unit)? = null
+        onProgress: ((scanned: Int, currentFile: String) -> Unit)? = null
     ): ScanResult = withContext(Dispatchers.IO) {
-        android.util.Log.d(TAG, "Starting scan of: $rootUri with forcePlatform=$forcePlatform")
-        val root = DocumentFile.fromTreeUri(context, rootUri)
-            ?: return@withContext ScanResult(emptyList(), 0, 0)
+        val rootDocId = runCatching { DocumentsContract.getTreeDocumentId(rootUri) }.getOrNull()
+            ?: return@withContext ScanResult(emptyList(), 0, 0, emptySet(), completed = false)
 
         val discovered = mutableListOf<GameEntity>()
-        val cueParentUris = mutableSetOf<String>()
-        var totalScanned = 0
-        var totalSkipped = 0
-
-        scanRecursive(root, discovered, cueParentUris, existingUris, forcePlatform, onProgress) { t, s ->
-            totalScanned += t; totalSkipped += s
-        }
-
-        ScanResult(
-            discovered = discovered,
-            skippedCount = totalSkipped,
-            totalScanned = totalScanned
-        )
-    }
-
-    private fun scanRecursive(
-        dir: DocumentFile,
-        results: MutableList<GameEntity>,
-        cueParentUris: MutableSet<String>,
-        existingUris: Set<String>,
-        forcePlatform: Platform?,
-        onProgress: ((Int, String) -> Unit)?,
-        statsCallback: (Int, Int) -> Unit
-    ) {
-        var totalScanned = 0
+        val seen = HashSet<String>()
+        var scanned = 0
         var skipped = 0
-        val children = dir.listFiles()
+        var completed = true
 
-        // First pass: collect .cue file locations
-        for (file in children) {
-            if (!file.isFile) continue
-            val name = file.name ?: continue
-            if (name.lowercase().endsWith(".cue")) {
-                dir.uri.toString().let { cueParentUris.add(it) }
-            }
-        }
+        // Breadth-first walk. Each queue item carries the folder names from the root down,
+        // so the platform can be inferred from any ancestor ("Roms/PS1/Final Fantasy VII/").
+        val queue = ArrayDeque<Pair<String, List<String>>>()
+        queue.add(rootDocId to listOfNotNull(rootDocId.substringAfterLast('/').substringAfterLast(':')))
 
-        // All valid extensions for the forced platform (if any)
-        val forcedExtensions = forcePlatform?.extensions
-
-        for (file in children) {
-            if (file.isDirectory) {
-                scanRecursive(file, results, cueParentUris, existingUris, forcePlatform, onProgress, statsCallback)
+        while (queue.isNotEmpty()) {
+            currentCoroutineContext().ensureActive()
+            val (dirId, path) = queue.removeFirst()
+            val children = listChildren(rootUri, dirId)
+            if (children == null) {
+                completed = false
                 continue
             }
 
-            if (!file.isFile) continue
-            val name = file.name ?: continue
-            val uri = file.uri.toString()
-            totalScanned++
-            android.util.Log.d(TAG, "Checking file: $name ($uri)")
+            val (dirs, files) = children.filterNot { it.name.startsWith(".") }.partition { it.isDir }
+            dirs.filterNot { it.name.lowercase() in IGNORED_FOLDERS }
+                .forEach { queue.add(it.docId to (path + it.name)) }
 
-            onProgress?.invoke(results.size, name)
+            val extensionsHere = files.map { extensionOf(it.name) }.toSet()
+            val hasPlaylist = ".m3u" in extensionsHere
+            val hasCueOrGdi = ".cue" in extensionsHere || ".gdi" in extensionsHere
 
-            // Skip if already in database
-            if (uri in existingUris) {
-                skipped++
-                android.util.Log.d(TAG, "  -> Skipped (DUPLICATE)")
-                continue
-            }
+            for (file in files) {
+                val uri = DocumentsContract.buildDocumentUriUsingTree(rootUri, file.docId).toString()
+                seen += uri
+                scanned++
+                onProgress?.invoke(scanned, file.name)
 
-            val extension = "." + name.substringAfterLast(".", "").lowercase()
+                if (uri in existingUris) { skipped++; continue }
 
-            // Skip .bin files if a .cue exists in the same folder
-            if (extension == ".bin" && dir.uri.toString() in cueParentUris) {
-                skipped++
-                android.util.Log.d(TAG, "  -> Skipped (.bin with .cue present)")
-                continue
-            }
+                val ext = extensionOf(file.name)
+                // Track files belong to their .cue/.gdi sheet; discs belong to their .m3u playlist.
+                if ((ext == ".bin" || ext == ".raw") && hasCueOrGdi) { skipped++; continue }
+                if (hasPlaylist && ext in MULTI_DISC_EXTENSIONS) { skipped++; continue }
 
-            val platform: Platform
-
-            if (forcePlatform != null) {
-                // Forced mode: accept any file that matches the platform's extensions
-                // OR accept common ROM archive extensions
-                if (forcedExtensions != null && extension in forcedExtensions) {
-                    platform = forcePlatform
-                } else {
-                    skipped++
-                    android.util.Log.d(TAG, "  -> Skipped (Extension $extension not valid for forced platform $forcePlatform)")
-                    continue
+                val platform = when {
+                    forcePlatform != null -> forcePlatform.takeIf { ext in it.extensions }
+                    else -> detectPlatform(ext, path)
                 }
-            } else {
-                // Auto-detect mode: map extension -> platform
-                val platforms = Platform.fromExtension(extension)
-                if (platforms.isEmpty()) {
-                    skipped++
-                    android.util.Log.d(TAG, "  -> Skipped (Unknown extension: $extension)")
-                    continue
-                }
-                platform = if (platforms.size > 1) {
-                    inferPlatformFromPath(dir, platforms) ?: platforms.first()
-                } else {
-                    platforms.first()
-                }
-            }
+                if (platform == null) { skipped++; continue }
 
-            val displayTitle = HashUtil.cleanFilename(name).ifBlank { name }
-
-            results.add(
-                GameEntity(
+                discovered += GameEntity(
                     fileUri = uri,
-                    filename = name,
-                    displayTitle = displayTitle,
+                    filename = file.name,
+                    displayTitle = HashUtil.displayTitle(file.name),
                     platformTag = platform.tag
                 )
-            )
-            android.util.Log.d(TAG, "  -> ACCEPTED as ${platform.tag}")
+            }
         }
 
-        statsCallback(totalScanned, skipped)
+        Log.d(TAG, "Scan of $rootUri: $scanned files, ${discovered.size} new, $skipped skipped, completed=$completed")
+        ScanResult(discovered, skipped, scanned, seen, completed)
     }
 
-    /**
-     * Infer platform from parent folder name for ambiguous extensions.
-     */
-    private fun inferPlatformFromPath(dir: DocumentFile, candidates: List<Platform>): Platform? {
-        val dirName = dir.name?.lowercase() ?: return null
-        val normalizedDirName = dirName.replace(Regex("[^a-z0-9]"), "")
+    private fun detectPlatform(ext: String, folderPath: List<String>): Platform? {
+        val candidates = Platform.fromExtension(ext)
+        if (candidates.isEmpty()) return null
+        // Nearest folder that names a console wins.
+        for (folder in folderPath.asReversed()) {
+            Platform.fromFolderName(folder, candidates)?.let { return it }
+        }
+        // Unambiguous extensions (.sfc, .gba…) need no folder hint. Ambiguous ones (.zip, .iso)
+        // are skipped rather than guessed: a wrong console is worse than a missing game.
+        return candidates.singleOrNull()
+    }
 
-        return candidates.find { platform ->
-            dirName.contains(platform.tag) ||
-            normalizedDirName.contains(platform.tag) ||
-            dirName.contains(platform.displayName.lowercase())
+    private fun listChildren(treeUri: Uri, parentDocId: String): List<Entry>? = try {
+        val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentDocId)
+        context.contentResolver.query(
+            childrenUri,
+            arrayOf(Document.COLUMN_DOCUMENT_ID, Document.COLUMN_DISPLAY_NAME, Document.COLUMN_MIME_TYPE),
+            null, null, null
+        )?.use { c ->
+            buildList {
+                while (c.moveToNext()) {
+                    val id = c.getString(0) ?: continue
+                    val name = c.getString(1) ?: continue
+                    add(Entry(id, name, c.getString(2) == Document.MIME_TYPE_DIR))
+                }
+            }
+        }
+    } catch (e: Exception) {
+        Log.w(TAG, "Could not list $parentDocId: ${e.message}")
+        null
+    }
+
+    private fun extensionOf(name: String) = "." + name.substringAfterLast('.', "").lowercase()
+
+    companion object {
+        private const val TAG = "RomScanner"
+        const val AUTO_DETECT_TAG = "auto"
+
+        private val MULTI_DISC_EXTENSIONS = setOf(".cue", ".chd", ".iso", ".pbp", ".gdi", ".cdi", ".ecm", ".ccd")
+        private val IGNORED_FOLDERS = setOf(
+            "bios", "media", "images", "downloaded_images", "downloaded_media",
+            "screenshots", "videos", "manuals", "snaps", "boxart", "covers", "saves", "states"
+        )
+
+        /**
+         * Prefix shared by the document URIs of every file inside [treeUri], e.g.
+         * `content://…/tree/primary%3ARoms/document/primary%3ARoms`.
+         */
+        fun documentUriPrefix(treeUri: Uri): String {
+            val treeId = DocumentsContract.getTreeDocumentId(treeUri)
+            return DocumentsContract.buildDocumentUriUsingTree(treeUri, treeId).toString()
         }
     }
 }

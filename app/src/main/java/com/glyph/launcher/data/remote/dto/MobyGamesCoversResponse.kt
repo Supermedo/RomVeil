@@ -17,6 +17,9 @@ data class MobyGamesCoverGroup(
 
 @Serializable
 data class MobyGamesCover(
+    /** e.g. "Front Cover", "Back Cover", "Media". */
+    @SerialName("scan_of")
+    val scanOf: String? = null,
     @SerialName("image")
     val image: String? = null,
     @SerialName("thumbnail_image")

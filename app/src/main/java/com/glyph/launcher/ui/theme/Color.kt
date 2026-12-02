@@ -1,35 +1,39 @@
 package com.glyph.launcher.ui.theme
 
+import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.graphics.Color
 
-// ── Glyph Palette ────────────────────────────────────────────────────────────
-// A minimalist dark palette designed for high-contrast typography on blurred backgrounds.
+// ── RomVeil Palette ──────────────────────────────────────────────────────────
+// A dark palette for high-contrast typography on blurred cover art, with one accent
+// colour. The accent follows the selected game's cover art on the main screen
+// (see LocalAccent); everywhere else it is the brand violet.
 
 val GlyphBlack = Color(0xFF000000)
-val GlyphDarkSurface = Color(0xFF0A0A0A)
-val GlyphSurface = Color(0xFF121212)
-val GlyphOverlay = Color(0x66000000)            // 40% black for background overlay
+val GlyphDarkSurface = Color(0xFF0E0C14)        // dialogs, sheets
+val GlyphSurface = Color(0xFF17141F)            // cards, rows
+val GlyphSurfaceRaised = Color(0xFF221E2D)      // focused / hovered cards
+val GlyphOverlay = Color(0x66000000)            // 40% black over background art
 
 val GlyphWhite = Color(0xFFFFFFFF)
-val GlyphWhiteHigh = Color(0xFFF0F0F0)          // High-emphasis text
-val GlyphWhiteMedium = Color(0xB3FFFFFF)         // 70% white — secondary text
-val GlyphWhiteLow = Color(0x4DFFFFFF)            // 30% white — deselected items
-val GlyphWhiteDisabled = Color(0x1AFFFFFF)       // 10% white — very subtle
+val GlyphWhiteHigh = Color(0xFFF4F2FA)          // primary text
+val GlyphWhiteMedium = Color(0xB3FFFFFF)        // 70% — secondary text
+val GlyphWhiteLow = Color(0x4DFFFFFF)           // 30% — deselected items
+val GlyphWhiteDisabled = Color(0x1AFFFFFF)      // 10% — hairlines, idle chips
 
-val GlyphAccent = Color(0xFFE0E0E0)             // Soft accent for subtle highlights
-val GlyphDimmed = Color(0xFF666666)              // Metadata text
-/** Bright focus ring so controller selection is obvious on TV/gamepad */
-val GlyphFocusRing = Color(0xFF00D4FF)          // Cyan
+/** Glass panels: a faint white fill with a hairline border. */
+val GlassFill = Color(0x14FFFFFF)
+val GlassBorder = Color(0x1FFFFFFF)
 
-// Platform badge colors (optional, for subtle platform indicators)
-val PlatformNES     = Color(0xFFB71C1C)
-val PlatformSNES    = Color(0xFF6A1B9A)
-val PlatformN64     = Color(0xFF1B5E20)
-val PlatformGB      = Color(0xFF004D40)
-val PlatformGBA     = Color(0xFF311B92)
-val PlatformNDS     = Color(0xFF0D47A1)
-val PlatformGenesis = Color(0xFFBF360C)
-val PlatformPSX     = Color(0xFF1A237E)
-val PlatformPSP     = Color(0xFF263238)
-val PlatformNeoGeo  = Color(0xFFFFB300)  // Neo Geo gold
-val PlatformArcade  = Color(0xFFF57F17)
+/** Brand accent (matches the launcher icon). */
+val GlyphBrand = Color(0xFF9D8CFF)
+val GlyphAccent = Color(0xFFC4B8FF)             // lighter accent for text on dark
+val GlyphDimmed = Color(0xFF8A8597)             // metadata text
+val GlyphDanger = Color(0xFFFF6B7A)
+val GlyphSuccess = Color(0xFF5EE6A8)
+val GlyphStar = Color(0xFFFFC857)
+
+/** Bright focus ring so controller selection is obvious on TV/gamepad. */
+val GlyphFocusRing = GlyphBrand
+
+/** Current accent colour. The main screen provides one taken from the selected cover art. */
+val LocalAccent = staticCompositionLocalOf { GlyphBrand }

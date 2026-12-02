@@ -9,6 +9,12 @@ plugins {
     alias(libs.plugins.kotlin.serialization)
 }
 
+composeCompiler {
+    // Skip re-running a composable when its inputs are the same objects as last time, even
+    // for types Compose cannot prove immutable (lists of games). Less work per frame.
+    enableStrongSkippingMode = true
+}
+
 android {
     namespace = "com.glyph.launcher"
     compileSdk = 35
@@ -27,6 +33,9 @@ android {
         versionCode = 7
         versionName = "1.0.6"
 
+        // GitHub repository ("owner/name") whose releases the in-app updater installs.
+        buildConfigField("String", "UPDATE_REPO", "\"Supermedo/RomVeil\"")
+
         // Scraper API keys — set in Settings or leave empty
         buildConfigField("String", "THEGAMESDB_API_KEY", "\"\"")
         buildConfigField("String", "RAWG_API_KEY", "\"\"")
@@ -36,10 +45,13 @@ android {
         // Add to local.properties: twitch.client.id=your_id  and  twitch.client.secret=your_secret
         val localProperties = Properties()
         rootProject.file("local.properties").takeIf { it.exists() }?.inputStream()?.use { localProperties.load(it) }
-        val twitchClientId = (localProperties.getProperty("twitch.client.id") ?: "").trim().replace("\"", "\\\"")
-        val twitchClientSecret = (localProperties.getProperty("twitch.client.secret") ?: "").trim().replace("\"", "\\\"")
-        val ssDevId = (localProperties.getProperty("screenscraper.dev.id") ?: "").trim().replace("\"", "\\\"")
-        val ssDevPass = (localProperties.getProperty("screenscraper.dev.password") ?: "").trim().replace("\"", "\\\"")
+        // Values may be written with or without surrounding quotes in local.properties.
+        fun localProp(key: String): String =
+            (localProperties.getProperty(key) ?: "").trim().removeSurrounding("\"").replace("\"", "\\\"")
+        val twitchClientId = localProp("twitch.client.id")
+        val twitchClientSecret = localProp("twitch.client.secret")
+        val ssDevId = localProp("screenscraper.dev.id")
+        val ssDevPass = localProp("screenscraper.dev.password")
 
         buildConfigField("String", "TWITCH_CLIENT_ID", "\"$twitchClientId\"")
         buildConfigField("String", "TWITCH_CLIENT_SECRET", "\"$twitchClientSecret\"")
@@ -63,10 +75,14 @@ android {
 
     buildTypes {
         release {
-            signingConfig = signingConfigs.getByName("release")
+            // Only sign with the release key when keystore.properties exists; otherwise the
+            // build would fail with a null storeFile. Unsigned release APKs can be signed later.
+            if (rootProject.file("keystore.properties").exists()) {
+                signingConfig = signingConfigs.getByName("release")
+            }
 
-            isMinifyEnabled = false
-            isShrinkResources = false
+            isMinifyEnabled = true
+            isShrinkResources = true
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
@@ -90,6 +106,22 @@ android {
 
     lint {
         abortOnError = false
+    }
+
+    testOptions {
+        unitTests {
+            // Robolectric needs the merged resources to draw Compose screens.
+            isIncludeAndroidResources = true
+            // Screenshot renders only run when asked for:
+            //   ./gradlew testDebugUnitTest -Pscreenshots=<output folder>
+            val screenshotsDir = providers.gradleProperty("screenshots").orNull
+            all { test ->
+                if (screenshotsDir != null) {
+                    test.systemProperty("romveil.screenshots", screenshotsDir)
+                    test.systemProperty("robolectric.pixelCopyRenderMode", "hardware")
+                }
+            }
+        }
     }
 
     packaging {
@@ -138,7 +170,15 @@ dependencies {
 
     // Image
     implementation(libs.coil.compose)
+    implementation(libs.androidx.palette)
 
     // Serialization
     implementation(libs.kotlinx.serialization.json)
+
+    // Tests
+    testImplementation(libs.junit)
+    testImplementation(libs.robolectric)
+    testImplementation(platform(libs.androidx.compose.bom))
+    testImplementation(libs.androidx.ui.test.junit4)
+    debugImplementation(libs.androidx.ui.test.manifest)
 }

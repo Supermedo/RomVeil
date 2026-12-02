@@ -1,59 +1,67 @@
 package com.glyph.launcher.ui.main
 
+import android.net.Uri
 import android.view.KeyEvent
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.glyph.launcher.data.local.entity.GameEntity
 import com.glyph.launcher.data.repository.GameRepository
+import com.glyph.launcher.data.repository.ScrapingController
+import com.glyph.launcher.data.repository.ScrapingProgress
+import com.glyph.launcher.data.update.UpdateManager
+import com.glyph.launcher.data.update.UpdateState
 import com.glyph.launcher.domain.model.Platform
 import com.glyph.launcher.util.InputHandler
 import com.glyph.launcher.util.PreferencesManager
+import com.glyph.launcher.util.SortMode
 import dagger.hilt.android.lifecycle.HiltViewModel
-import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import javax.inject.Inject
+import kotlin.random.Random
 
 const val FILTER_FAVORITES = "FILTER_FAVORITES"
 
 @HiltViewModel
 class MainViewModel @Inject constructor(
     private val repository: GameRepository,
-    private val preferencesManager: PreferencesManager
+    private val preferencesManager: PreferencesManager,
+    private val scrapingController: ScrapingController,
+    private val updateManager: UpdateManager
 ) : ViewModel() {
 
     // ── UI State ─────────────────────────────────────────────────────────────
 
-    /** Bar chip index: 0=ALL, 1..n=platforms, n+1=SETTINGS, n+2=BACK. L1/R1 cycle; A confirms. */
     data class UiState(
         val games: List<GameEntity> = emptyList(),
         val selectedIndex: Int = 0,
+        /** Platform tags that have at least one game. */
         val platforms: List<String> = emptyList(),
-        val activePlatformFilter: String? = null,     // null = "All"
-        val isLoading: Boolean = true,
-        val isEmpty: Boolean = false,
-        val barSelectionIndex: Int = 0,              // 0=ALL, 1..size=platform, size+1=SETTINGS, size+2=BACK
-        val transitionDirection: Int = 0,            // 1=Forward (Slide Left), -1=Backward (Slide Right)
+        /** null = all games, [FILTER_FAVORITES], or a platform tag. */
+        val activeFilter: String? = null,
+        val sortMode: SortMode = SortMode.TITLE,
         val searchQuery: String = "",
-        val isSearchActive: Boolean = false
+        val isLoading: Boolean = true,
+        val libraryIsEmpty: Boolean = false,
+        /** +1 = moved forward through the filter bar, -1 = backwards (drives the slide animation). */
+        val transitionDirection: Int = 0,
+        val scraping: ScrapingProgress? = null,
+        /** Tint the UI with a colour taken from the selected cover (Settings → Appearance). */
+        val dynamicAccent: Boolean = true,
+        /** Show the selected game as its disc/cartridge instead of the box (Settings → Appearance). */
+        val mediaCovers: Boolean = true
     ) {
         val selectedGame: GameEntity? get() = games.getOrNull(selectedIndex)
-        fun isSettingsSelected(): Boolean = when {
-            platforms.isEmpty() -> barSelectionIndex == 0
-            else -> barSelectionIndex == platforms.size + 2
-        }
-        fun isBackSelected(): Boolean = when {
-            platforms.isEmpty() -> barSelectionIndex == 1
-            else -> barSelectionIndex == platforms.size + 3
-        }
+
+        /** Filter bar entries in order: ALL, FAVORITES, then each platform. */
+        val filters: List<String?> get() = listOf(null, FILTER_FAVORITES) + platforms
     }
 
     private val _uiState = MutableStateFlow(UiState())
@@ -61,312 +69,295 @@ class MainViewModel @Inject constructor(
 
     // ── Events (one-shot) ────────────────────────────────────────────────────
 
-    sealed class Event {
-        data class LaunchGame(val game: GameEntity) : Event()
-        data class ShowEmulatorPicker(val game: GameEntity, val platform: Platform) : Event()
-        data class ShowRomOptions(val game: GameEntity) : Event()
-        object NavigateToSetup : Event()
-        object GoBack : Event()
-        object ToggleSearch : Event()
+    sealed interface Event {
+        data class LaunchGame(val game: GameEntity, val emulatorPackage: String) : Event
+        data class ShowEmulatorPicker(val game: GameEntity, val platform: Platform) : Event
+        data class ShowRomOptions(val game: GameEntity) : Event
+        data object OpenSettings : Event
+        data object ToggleSearch : Event
+        data class Message(val text: String) : Event
     }
 
-    private val _events = MutableSharedFlow<Event>(extraBufferCapacity = 1)
-    val events = _events.asSharedFlow()
+    // A Channel (not a SharedFlow) so events sent while the screen is briefly away are not lost.
+    private val _events = Channel<Event>(Channel.BUFFERED)
+    val events = _events.receiveAsFlow()
 
     // ── Internal State ───────────────────────────────────────────────────────
 
-    private val _platformFilter = MutableStateFlow<String?>(null)
-    private val _searchQuery = MutableStateFlow("")
+    private val filter = MutableStateFlow<String?>(null)
+    private val query = MutableStateFlow("")
+    /** Game the user is on; kept across list updates so the selection doesn't jump. */
+    private var selectedGameId: Long? = null
 
     init {
-        observeGames()
-        restoreLastPlatformFilter()
+        viewModelScope.launch {
+            filter.value = preferencesManager.lastPlatformFilter.first()
+            observeGames()
+        }
+        viewModelScope.launch {
+            scrapingController.state.collect { s -> _uiState.update { it.copy(scraping = s.progress?.takeIf { s.isScraping }) } }
+        }
+        viewModelScope.launch {
+            preferencesManager.dynamicAccent.collect { on -> _uiState.update { it.copy(dynamicAccent = on) } }
+        }
+        viewModelScope.launch {
+            preferencesManager.mediaCovers.collect { on -> _uiState.update { it.copy(mediaCovers = on) } }
+        }
+        // Artwork that was still downloading when the app was last closed would otherwise stay
+        // "Looking for artwork…" forever.
+        viewModelScope.launch {
+            if (preferencesManager.autoScrape.first()) scrapingController.resumeInterrupted()
+        }
+        // Look for a new version (at most twice a day) and mention it once when there is one.
+        updateManager.checkIfDue()
+        viewModelScope.launch {
+            val found = updateManager.state.first { it is UpdateState.Available } as UpdateState.Available
+            _events.send(Event.Message("RomVeil ${found.update.version} is available · Settings › About"))
+        }
     }
 
-    private fun observeGames() {
-        viewModelScope.launch {
-            combine(
-                repository.getAllGames(),
-                repository.getDistinctPlatforms(),
-                _platformFilter,
-                _searchQuery
-            ) { allGames, platforms, filter, query ->
-                val platformFiltered = when {
-                    filter == FILTER_FAVORITES -> allGames.filter { it.isFavorite }
-                    filter != null -> allGames.filter { it.platformTag == filter }
-                    else -> allGames
-                }
-
-                val filtered = if (query.isNotBlank()) {
-                    platformFiltered.filter {
-                        it.displayTitle.contains(query, ignoreCase = true) ||
-                        it.filename.contains(query, ignoreCase = true)
+    private suspend fun observeGames() {
+        combine(
+            repository.getAllGames(),
+            filter,
+            query,
+            preferencesManager.sortMode
+        ) { all, f, q, sort -> Snapshot(all, f, q, sort) }
+            .collect { snap ->
+                val platforms = snap.all.map { it.platformTag }.distinct()
+                    .sortedBy { tag -> Platform.fromTag(tag)?.ordinal ?: Int.MAX_VALUE }
+                // A filter for a platform that no longer has games falls back to ALL.
+                val activeFilter = snap.filter?.takeIf { it == FILTER_FAVORITES || it in platforms }
+                val visible = snap.all
+                    .filter { g ->
+                        when (activeFilter) {
+                            null -> true
+                            FILTER_FAVORITES -> g.isFavorite
+                            else -> g.platformTag == activeFilter
+                        }
                     }
-                } else {
-                    platformFiltered
-                }
+                    .filter { g -> snap.query.isBlank() || matchesQuery(g, snap.query) }
+                    .let { sort(it, snap.sort) }
 
                 _uiState.update { current ->
-                    val newIndex = current.selectedIndex.coerceIn(0, (filtered.size - 1).coerceAtLeast(0))
-                    val barMax = if (platforms.isEmpty()) 1 else platforms.size + 3 // ALL, FAV, [platforms], SETTINGS, BACK
-                    val syncedBarIndex = when {
-                        current.barSelectionIndex !in 0..barMax -> 0
-                        platforms.isEmpty() -> current.barSelectionIndex
-                        filter == FILTER_FAVORITES -> 1
-                        filter != null && filter in platforms -> platforms.indexOf(filter) + 2
-                        current.barSelectionIndex == platforms.size + 2 -> platforms.size + 2 // SETTINGS
-                        current.barSelectionIndex == platforms.size + 3 -> platforms.size + 3 // BACK
-                        else -> 0 // ALL or invalid
-                    }
+                    val keepIndex = selectedGameId?.let { id -> visible.indexOfFirst { it.gameId == id } } ?: -1
+                    val index = if (keepIndex >= 0) keepIndex else current.selectedIndex.coerceIn(0, (visible.size - 1).coerceAtLeast(0))
+                    selectedGameId = visible.getOrNull(index)?.gameId
                     current.copy(
-                        games = filtered,
+                        games = visible,
+                        selectedIndex = index,
                         platforms = platforms,
-                        activePlatformFilter = filter,
-                        selectedIndex = newIndex,
+                        activeFilter = activeFilter,
+                        sortMode = snap.sort,
+                        searchQuery = snap.query,
                         isLoading = false,
-                        isEmpty = filtered.isEmpty(),
-                        barSelectionIndex = syncedBarIndex,
-                        searchQuery = query,
-                        isSearchActive = query.isNotBlank()
+                        libraryIsEmpty = snap.all.isEmpty()
                     )
                 }
-            }.collect { /* combined flow drives state updates above */ }
+            }
+    }
+
+    private data class Snapshot(val all: List<GameEntity>, val filter: String?, val query: String, val sort: SortMode)
+
+    private fun matchesQuery(game: GameEntity, q: String): Boolean {
+        val platform = Platform.fromTag(game.platformTag)
+        return game.displayTitle.contains(q, ignoreCase = true) ||
+            game.filename.contains(q, ignoreCase = true) ||
+            game.genre?.contains(q, ignoreCase = true) == true ||
+            game.developer?.contains(q, ignoreCase = true) == true ||
+            platform?.shortLabel.equals(q, ignoreCase = true) ||
+            platform?.displayName?.contains(q, ignoreCase = true) == true
+    }
+
+    private fun sort(games: List<GameEntity>, mode: SortMode): List<GameEntity> {
+        val byTitle = compareBy<GameEntity, String>(String.CASE_INSENSITIVE_ORDER) { it.displayTitle }
+        return when (mode) {
+            SortMode.TITLE -> games.sortedWith(byTitle)
+            SortMode.RECENTLY_PLAYED -> games.sortedWith(compareByDescending<GameEntity> { it.lastPlayed ?: 0L }.then(byTitle))
+            SortMode.MOST_PLAYED -> games.sortedWith(compareByDescending<GameEntity> { it.playCount }.then(byTitle))
+            SortMode.RECENTLY_ADDED -> games.sortedWith(compareByDescending<GameEntity> { it.addedAt }.then(byTitle))
+            SortMode.RATING -> games.sortedWith(compareByDescending<GameEntity> { it.rating ?: -1f }.then(byTitle))
         }
     }
 
-    private fun restoreLastPlatformFilter() {
+    // ── Search & sort ────────────────────────────────────────────────────────
+
+    fun setSearchQuery(text: String) {
+        query.value = text
+        resetSelection()
+    }
+
+    fun clearSearch() = setSearchQuery("")
+
+    fun cycleSortMode() {
         viewModelScope.launch {
-            val lastFilter = preferencesManager.lastPlatformFilter.first()
-            _platformFilter.value = lastFilter
+            preferencesManager.setSortMode(_uiState.value.sortMode.next())
+            resetSelection()
         }
-    }
-
-    // ── Search ────────────────────────────────────────────────────────────────
-
-    fun setSearchQuery(query: String) {
-        _searchQuery.value = query
-    }
-
-    fun clearSearch() {
-        _searchQuery.value = ""
     }
 
     // ── Input Handling ───────────────────────────────────────────────────────
 
-    /**
-     * Handle a hardware key event from the controller.
-     * Returns true if the event was consumed.
-     */
+    /** Handle a hardware key event from the controller. Returns true if the event was consumed. */
     fun onKeyEvent(event: KeyEvent): Boolean {
         val action = InputHandler.mapKeyEvent(event)
-        if (action == InputHandler.Action.NONE) return false
-
+        if (action == InputHandler.Action.NONE || action == InputHandler.Action.BACK) return false
+        // Swallow auto-repeat of held buttons so holding A doesn't launch twice.
+        if (event.repeatCount > 0 && !InputHandler.isRepeatable(action)) return true
         when (action) {
             InputHandler.Action.NAVIGATE_DOWN -> moveSelection(1)
             InputHandler.Action.NAVIGATE_UP -> moveSelection(-1)
-            InputHandler.Action.CONFIRM -> {
-                val state = _uiState.value
-                when {
-                    state.isSettingsSelected() -> { _events.tryEmit(Event.NavigateToSetup); return true }
-                    state.isBackSelected() -> { _events.tryEmit(Event.GoBack); return true }
-                    else -> confirmSelection()
-                }
-            }
-            InputHandler.Action.BACK -> { /* Let system handle back */ return false }
-            InputHandler.Action.OPTIONS -> {
-                _uiState.value.selectedGame?.let { _events.tryEmit(Event.ShowRomOptions(it)) }
-            }
-            InputHandler.Action.TRIGGER_RIGHT -> cyclePlatformSelection(forward = true)
-            InputHandler.Action.TRIGGER_LEFT -> cyclePlatformSelection(forward = false)
-            InputHandler.Action.MENU -> {
-                _events.tryEmit(Event.NavigateToSetup)
-            }
-            InputHandler.Action.SEARCH -> {
-                _events.tryEmit(Event.ToggleSearch)
-            }
-            InputHandler.Action.TOGGLE_FAVORITE -> {
-                _uiState.value.selectedGame?.let { toggleFavorite(it) }
-            }
-            else -> return false
+            InputHandler.Action.NAVIGATE_RIGHT -> jumpLetter(forward = true)
+            InputHandler.Action.NAVIGATE_LEFT -> jumpLetter(forward = false)
+            InputHandler.Action.CONFIRM -> confirmSelection()
+            InputHandler.Action.OPTIONS -> _uiState.value.selectedGame?.let { _events.trySend(Event.ShowRomOptions(it)) }
+            InputHandler.Action.TRIGGER_RIGHT -> cycleFilter(forward = true)
+            InputHandler.Action.TRIGGER_LEFT -> cycleFilter(forward = false)
+            InputHandler.Action.MENU -> _events.trySend(Event.OpenSettings)
+            InputHandler.Action.SEARCH -> _events.trySend(Event.ToggleSearch)
+            InputHandler.Action.TOGGLE_FAVORITE -> _uiState.value.selectedGame?.let(::toggleFavorite)
+            InputHandler.Action.CYCLE_SORT -> cycleSortMode()
+            InputHandler.Action.RANDOM -> selectRandom()
+            // Back is left to the system (closes search, dialogs, or the app).
+            InputHandler.Action.BACK, InputHandler.Action.NONE -> return false
         }
         return true
     }
 
-    /**
-     * Move the selection index by delta (+1 = down, -1 = up).
-     */
     fun moveSelection(delta: Int) {
-        _uiState.update { current ->
-            if (current.games.isEmpty()) return@update current
-            val newIndex = (current.selectedIndex + delta)
-                .coerceIn(0, current.games.size - 1)
-            current.copy(selectedIndex = newIndex)
-        }
+        val games = _uiState.value.games
+        if (games.isEmpty()) return
+        selectIndex((_uiState.value.selectedIndex + delta).coerceIn(0, games.size - 1))
     }
 
-    /**
-     * Select a game by index (e.g., from touch tap).
-     */
     fun selectIndex(index: Int) {
         _uiState.update { current ->
-            if (index in current.games.indices) {
-                current.copy(selectedIndex = index)
-            } else current
+            if (index !in current.games.indices) return@update current
+            selectedGameId = current.games[index].gameId
+            current.copy(selectedIndex = index)
         }
     }
 
-    /**
-     * Confirm the current selection — launch the game.
-     */
+    /** "Surprise me": jump to a random game. */
+    fun selectRandom() {
+        val size = _uiState.value.games.size
+        if (size < 2) return
+        var next: Int
+        do { next = Random.nextInt(size) } while (next == _uiState.value.selectedIndex)
+        selectIndex(next)
+    }
+
+    /** Jump to the first game of the next/previous starting letter (A–Z sort), else by a page. */
+    private fun jumpLetter(forward: Boolean) {
+        val state = _uiState.value
+        if (state.games.isEmpty()) return
+        if (state.sortMode != SortMode.TITLE) {
+            moveSelection(if (forward) PAGE_SIZE else -PAGE_SIZE)
+            return
+        }
+        fun letter(i: Int) = state.games[i].displayTitle.firstOrNull()?.uppercaseChar() ?: ' '
+        val currentLetter = letter(state.selectedIndex)
+        val target = if (forward) {
+            (state.selectedIndex + 1 until state.games.size).firstOrNull { letter(it) != currentLetter }
+        } else {
+            // Go to the start of the current letter group; if already there, the previous group.
+            val groupStart = (state.selectedIndex downTo 0).takeWhile { letter(it) == currentLetter }.lastOrNull() ?: state.selectedIndex
+            if (groupStart < state.selectedIndex) groupStart
+            else (groupStart - 1 downTo 0).firstOrNull()?.let { prev ->
+                val prevLetter = letter(prev)
+                (prev downTo 0).takeWhile { letter(it) == prevLetter }.last()
+            }
+        }
+        target?.let(::selectIndex)
+    }
+
+    /** Launch the selected game, or ask which emulator to use. */
     fun confirmSelection() {
         val game = _uiState.value.selectedGame ?: return
         val platform = Platform.fromTag(game.platformTag) ?: return
-
         viewModelScope.launch {
-            // Check if there's a preferred emulator for this platform
-            val preferredPackage = game.preferredEmulatorPackage
+            val preferred = game.preferredEmulatorPackage
                 ?: preferencesManager.getEmulatorPreference(game.platformTag).first()
+            _events.send(
+                if (preferred != null) Event.LaunchGame(game, preferred)
+                else Event.ShowEmulatorPicker(game, platform)
+            )
+        }
+    }
 
-            if (preferredPackage != null) {
-                repository.recordPlay(game.gameId)
-                _events.emit(Event.LaunchGame(game.copy(preferredEmulatorPackage = preferredPackage)))
+    /**
+     * Emulator chosen in the picker. With [alwaysUse] it becomes the platform default;
+     * otherwise it is remembered for this game only.
+     */
+    fun onEmulatorSelected(game: GameEntity, emulatorPackage: String, alwaysUse: Boolean) {
+        viewModelScope.launch {
+            if (alwaysUse) {
+                preferencesManager.setEmulatorPreference(game.platformTag, emulatorPackage)
+                repository.setPreferredEmulator(game.gameId, null)
             } else {
-                // Need to show emulator picker
-                _events.emit(Event.ShowEmulatorPicker(game, platform))
+                repository.setPreferredEmulator(game.gameId, emulatorPackage)
             }
+            _events.send(Event.LaunchGame(game, emulatorPackage))
         }
     }
 
-    /** Cycle bar: ALL -> FAV -> platforms -> SETTINGS -> BACK. */
-    fun cyclePlatformSelection(forward: Boolean) {
-        val state = _uiState.value
-        val platforms = state.platforms
-        val total = if (platforms.isEmpty()) 2 else platforms.size + 4  // empty: SETTINGS, BACK; else ALL, FAV, [platforms], SETTINGS, BACK
-        val next = if (forward) {
-            (state.barSelectionIndex + 1) % total
-        } else {
-            (state.barSelectionIndex - 1 + total) % total
-        }
-        val direction = if (forward) 1 else -1
-        _uiState.update { it.copy(barSelectionIndex = next, transitionDirection = direction) }
-        
-        if (platforms.isEmpty()) return // Only SETTINGS/BACK logic if empty, handled by confirmSelection or click? No, Confirm handles action.
-        
-        when (next) {
-            0 -> {
-                _platformFilter.value = null
-                viewModelScope.launch { preferencesManager.setLastPlatformFilter(null) }
-            }
-            1 -> {
-                _platformFilter.value = FILTER_FAVORITES
-                viewModelScope.launch { preferencesManager.setLastPlatformFilter(FILTER_FAVORITES) }
-            }
-            in 2..platforms.size + 1 -> {
-                val filter = platforms[next - 2]
-                _platformFilter.value = filter
-                viewModelScope.launch { preferencesManager.setLastPlatformFilter(filter) }
-            }
-            else -> { /* SETTINGS or BACK */ }
-        }
+    /** Called after the emulator actually accepted the game. */
+    fun onGameLaunched(game: GameEntity) {
+        viewModelScope.launch { repository.recordPlay(game.gameId) }
     }
 
-    /**
-     * Set platform filter directly (e.g. tap on chip).
-     */
-    fun setPlatformFilter(platformTag: String?) {
-        val state = _uiState.value
-        _platformFilter.value = platformTag
-        
-        val barIndex = when {
-            platformTag == null -> 0
-            platformTag == FILTER_FAVORITES -> 1
-            else -> (state.platforms.indexOf(platformTag) + 2).coerceIn(0, state.platforms.size + 3)
-        }
-        
-        _uiState.update { it.copy(barSelectionIndex = barIndex) }
-        viewModelScope.launch {
-            preferencesManager.setLastPlatformFilter(platformTag)
-        }
+    // ── Filter bar ───────────────────────────────────────────────────────────
+
+    fun cycleFilter(forward: Boolean) {
+        val filters = _uiState.value.filters
+        val i = filters.indexOf(_uiState.value.activeFilter).coerceAtLeast(0)
+        val next = filters[(i + (if (forward) 1 else -1) + filters.size) % filters.size]
+        setFilter(next, direction = if (forward) 1 else -1)
     }
 
-    /**
-     * Set bar selection by index (e.g. when user focuses a chip with D-pad).
-     * Syncs platform filter when index is ALL or a platform chip.
-     */
-    fun setBarSelectionIndex(index: Int) {
-        val state = _uiState.value
-        val platforms = state.platforms
-        val maxIndex = if (platforms.isEmpty()) 1 else platforms.size + 3
-        val safe = index.coerceIn(0, maxIndex)
-        _uiState.update { it.copy(barSelectionIndex = safe) }
-        
-        if (platforms.isEmpty()) return
-        
-        when (safe) {
-            0 -> {
-                _platformFilter.value = null
-                viewModelScope.launch { preferencesManager.setLastPlatformFilter(null) }
-            }
-            1 -> {
-                _platformFilter.value = FILTER_FAVORITES
-                viewModelScope.launch { preferencesManager.setLastPlatformFilter(FILTER_FAVORITES) }
-            }
-            in 2..platforms.size + 1 -> {
-                val filter = platforms[safe - 2]
-                _platformFilter.value = filter
-                viewModelScope.launch { preferencesManager.setLastPlatformFilter(filter) }
-            }
-            else -> { /* SETTINGS or BACK */ }
-        }
+    fun setFilter(tag: String?, direction: Int = 0) {
+        if (tag == _uiState.value.activeFilter) return
+        _uiState.update { it.copy(transitionDirection = direction) }
+        resetSelection()
+        filter.value = tag
+        viewModelScope.launch { preferencesManager.setLastPlatformFilter(tag) }
     }
 
-    /**
-     * Record that a game was launched with a specific emulator.
-     * Optionally save as the default for this platform.
-     */
-    /**
-     * Record emulator choice and launch. Always save as default for this platform
-     * so the user doesn't have to select again next time.
-     */
-    fun onEmulatorSelected(
-        game: GameEntity,
-        emulatorPackage: String,
-        alwaysUse: Boolean
-    ) {
-        viewModelScope.launch {
-            preferencesManager.setEmulatorPreference(game.platformTag, emulatorPackage)
-            repository.recordPlay(game.gameId)
-            _events.emit(Event.LaunchGame(game.copy(preferredEmulatorPackage = emulatorPackage)))
-        }
+    private fun resetSelection() {
+        selectedGameId = null
+        _uiState.update { it.copy(selectedIndex = 0) }
     }
+
+    // ── ROM options ──────────────────────────────────────────────────────────
 
     fun rescrapeGame(game: GameEntity) {
-        viewModelScope.launch {
-            repository.scrapeGame(game)
-        }
+        scrapingController.scrapeOne(game.gameId)
+        _events.trySend(Event.Message("Looking for artwork…"))
     }
 
     fun deleteGame(game: GameEntity) {
-        viewModelScope.launch {
-            repository.deleteGame(game.gameId)
-        }
+        viewModelScope.launch { repository.deleteGame(game.gameId) }
     }
 
     fun updateGameTitle(gameId: Long, newTitle: String) {
-        viewModelScope.launch {
-            repository.updateGameTitle(gameId, newTitle)
-        }
+        viewModelScope.launch { repository.updateGameTitle(gameId, newTitle) }
     }
 
-    fun setGameCoverPath(gameId: Long, imagePath: String?) {
+    fun importCover(game: GameEntity, imageUri: Uri) {
         viewModelScope.launch {
-            repository.updateGameCoverPath(gameId, imagePath)
+            if (!repository.importCover(game.gameId, imageUri)) _events.send(Event.Message("Couldn't use that image"))
         }
     }
 
     fun toggleFavorite(game: GameEntity) {
-        viewModelScope.launch {
-            repository.updateFavorite(game.gameId, !game.isFavorite)
-        }
+        viewModelScope.launch { repository.updateFavorite(game.gameId, !game.isFavorite) }
+    }
+
+    fun resetEmulatorForGame(game: GameEntity) {
+        viewModelScope.launch { repository.setPreferredEmulator(game.gameId, null) }
+    }
+
+    private companion object {
+        const val PAGE_SIZE = 10
     }
 }

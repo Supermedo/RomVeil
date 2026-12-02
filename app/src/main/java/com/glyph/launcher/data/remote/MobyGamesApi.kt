@@ -17,6 +17,7 @@ interface MobyGamesApi {
     suspend fun searchGames(
         @Query("api_key") apiKey: String,
         @Query("title") title: String,
+        @Query("platform") platformId: Int? = null,
         @Query("format") format: String = "normal"
     ): Response<MobyGamesSearchResponse>
 
@@ -24,7 +25,6 @@ interface MobyGamesApi {
     suspend fun getCovers(
         @Path("gameId") gameId: Int,
         @Path("platformId") platformId: Int,
-        @Query("api_key") apiKey: String,
-        @Query("format") format: String = "normal"
+        @Query("api_key") apiKey: String
     ): Response<MobyGamesCoversResponse>
 }

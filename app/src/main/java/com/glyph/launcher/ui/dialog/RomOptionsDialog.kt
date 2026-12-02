@@ -1,39 +1,55 @@
 package com.glyph.launcher.ui.dialog
 
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
-import androidx.compose.foundation.focusable
-import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.border
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.Text
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Build
+import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.Favorite
+import androidx.compose.material.icons.filled.FavoriteBorder
+import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Add
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
-import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.window.Dialog
-import androidx.compose.ui.window.DialogProperties
+import androidx.compose.ui.unit.sp
 import com.glyph.launcher.data.local.entity.GameEntity
-import com.glyph.launcher.ui.theme.GlyphDarkSurface
+import com.glyph.launcher.domain.model.Platform
+import com.glyph.launcher.ui.components.GlassDialog
+import com.glyph.launcher.ui.components.InitialFocus
+import com.glyph.launcher.ui.components.MenuRow
+import com.glyph.launcher.ui.components.PillButton
+import com.glyph.launcher.ui.theme.GlassBorder
+import com.glyph.launcher.ui.theme.GlassFill
 import com.glyph.launcher.ui.theme.GlyphWhiteHigh
-import com.glyph.launcher.ui.theme.GlyphWhiteLow
-import com.glyph.launcher.ui.theme.GameMetadata
-import com.glyph.launcher.ui.theme.PlatformLabel
-import com.glyph.launcher.ui.theme.WindowSizeClass
-import com.glyph.launcher.ui.theme.rememberWindowSizeClass
+import com.glyph.launcher.ui.theme.InterFontFamily
+import com.glyph.launcher.ui.theme.LocalAccent
 
-/**
- * ROM context menu: rescrape cover, add image manually, delete game, change emulator.
- * Opened by Y button or long-press on game.
- */
+private enum class Page { MENU, RENAME, CONFIRM_DELETE }
+
+/** Per-game menu, opened with Y or a long press. */
 @Composable
 fun RomOptionsDialog(
     game: GameEntity,
@@ -42,120 +58,96 @@ fun RomOptionsDialog(
     onAddImage: (GameEntity) -> Unit,
     onDelete: (GameEntity) -> Unit,
     onChangeEmulator: (GameEntity) -> Unit,
+    onResetEmulator: (GameEntity) -> Unit,
     onToggleFavorite: (GameEntity) -> Unit,
     onDismiss: () -> Unit
 ) {
-    var showRename by androidx.compose.runtime.remember { androidx.compose.runtime.mutableStateOf(false) }
+    var page by remember { mutableStateOf(Page.MENU) }
+    val platformName = Platform.fromTag(game.platformTag)?.displayName ?: game.platformTag.uppercase()
 
-    if (showRename) {
-        RenameDialog(
-            initialName = game.displayTitle,
-            onConfirm = { newName ->
-                onRename(game, newName)
-                onDismiss()
-            },
-            onDismiss = { showRename = false }
-        )
-    } else {
-        val isCompact = rememberWindowSizeClass() == WindowSizeClass.COMPACT
-        Dialog(
-            onDismissRequest = onDismiss,
-            properties = DialogProperties(usePlatformDefaultWidth = false)
-        ) {
-            Column(
-                modifier = Modifier
-                    .padding(horizontal = if (isCompact) 16.dp else 48.dp)
-                    .fillMaxWidth(if (isCompact) 1f else 0.5f)
-                    .clip(RoundedCornerShape(16.dp))
-                    .background(GlyphDarkSurface)
-                    .padding(24.dp)
-            ) {
-                Text(
-                    text = "ROM OPTIONS",
-                    style = PlatformLabel.copy(color = GlyphWhiteHigh)
-                )
-                Spacer(modifier = Modifier.height(4.dp))
-                Text(
-                    text = game.displayTitle,
-                    style = GameMetadata.copy(color = GlyphWhiteLow),
-                    maxLines = 1
-                )
-                Spacer(modifier = Modifier.height(20.dp))
-
-                OptionRow(
-                    text = if (game.isFavorite) "Remove from Favorites" else "Add to Favorites",
-                    onClick = { onToggleFavorite(game); onDismiss() }
-                )
-                OptionRow(text = "Rename game", onClick = { showRename = true })
-                OptionRow(text = "Rescrape cover", onClick = { onRescrape(game); onDismiss() })
-                OptionRow(text = "Add image manually", onClick = { onAddImage(game); onDismiss() })
-                OptionRow(text = "Change emulator", onClick = { onChangeEmulator(game); onDismiss() })
-                OptionRow(text = "Delete game", onClick = { onDelete(game); onDismiss() })
-
-                Spacer(modifier = Modifier.height(8.dp))
-                OptionRow(text = "Cancel", onClick = onDismiss)
-            }
-        }
-    }
-}
-
-@Composable
-private fun RenameDialog(
-    initialName: String,
-    onConfirm: (String) -> Unit,
-    onDismiss: () -> Unit
-) {
-    var text by androidx.compose.runtime.remember { androidx.compose.runtime.mutableStateOf(initialName) }
-    
-    Dialog(onDismissRequest = onDismiss) {
-        Column(
-            modifier = Modifier
-                .background(GlyphDarkSurface, RoundedCornerShape(16.dp))
-                .padding(24.dp)
-                .fillMaxWidth(0.8f)
-        ) {
-            Text("RENAME GAME", style = PlatformLabel.copy(color = GlyphWhiteHigh))
-            Spacer(modifier = Modifier.height(16.dp))
-            
-            androidx.compose.material3.TextField(
-                value = text,
-                onValueChange = { text = it },
-                textStyle = GameMetadata.copy(color = GlyphWhiteHigh),
-                singleLine = true,
-                modifier = Modifier.fillMaxWidth()
+    when (page) {
+        Page.MENU -> GlassDialog(eyebrow = "Game options", title = game.displayTitle, subtitle = platformName, onDismiss = onDismiss) {
+            val first = remember { FocusRequester() }
+            MenuRow(
+                text = if (game.isFavorite) "Remove from favourites" else "Add to favourites",
+                icon = if (game.isFavorite) Icons.Default.Favorite else Icons.Default.FavoriteBorder,
+                focusRequester = first,
+                onClick = { onToggleFavorite(game); onDismiss() }
             )
-            
-            Spacer(modifier = Modifier.height(24.dp))
-            
-            androidx.compose.foundation.layout.Row(
-                horizontalArrangement = androidx.compose.foundation.layout.Arrangement.End,
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                androidx.compose.material3.TextButton(onClick = onDismiss) {
-                    Text("CANCEL", style = PlatformLabel.copy(color = GlyphWhiteLow))
-                }
-                androidx.compose.material3.TextButton(onClick = { onConfirm(text) }) {
-                    Text("SAVE", style = PlatformLabel.copy(color = com.glyph.launcher.ui.theme.GlyphAccent))
-                }
+            MenuRow(text = "Rename", icon = Icons.Default.Edit, onClick = { page = Page.RENAME })
+            MenuRow(
+                text = "Find artwork again",
+                supporting = "Search the online databases for this game",
+                icon = Icons.Default.Refresh,
+                onClick = { onRescrape(game); onDismiss() }
+            )
+            MenuRow(text = "Choose cover image…", icon = Icons.Default.Add, onClick = { onAddImage(game); onDismiss() })
+            MenuRow(text = "Change emulator", icon = Icons.Default.Build, onClick = { onChangeEmulator(game); onDismiss() })
+            if (game.preferredEmulatorPackage != null) {
+                MenuRow(
+                    text = "Use the system default emulator",
+                    supporting = "Forget the emulator chosen for this game",
+                    icon = Icons.Default.Build,
+                    onClick = { onResetEmulator(game); onDismiss() }
+                )
             }
+            MenuRow(text = "Remove from library", icon = Icons.Default.Delete, danger = true, onClick = { page = Page.CONFIRM_DELETE })
+            InitialFocus(first)
+        }
+
+        Page.RENAME -> RenamePage(
+            game = game,
+            onSave = { onRename(game, it); onDismiss() },
+            onCancel = { page = Page.MENU }
+        )
+
+        Page.CONFIRM_DELETE -> GlassDialog(
+            eyebrow = "Remove game",
+            title = game.displayTitle,
+            subtitle = "The ROM file stays on your device. Rescanning the folder adds it back.",
+            onDismiss = { page = Page.MENU }
+        ) {
+            val cancel = remember { FocusRequester() }
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                PillButton(text = "CANCEL", onClick = { page = Page.MENU }, modifier = Modifier.focusRequester(cancel))
+                PillButton(text = "REMOVE", primary = true, onClick = { onDelete(game); onDismiss() })
+            }
+            InitialFocus(cancel)
         }
     }
 }
 
 @Composable
-private fun OptionRow(
-    text: String,
-    onClick: () -> Unit,
-    modifier: Modifier = Modifier
-) {
-    Text(
-        text = text,
-        style = GameMetadata.copy(color = GlyphWhiteHigh),
-        modifier = modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(8.dp))
-            .clickable(role = Role.Button, onClick = onClick)
-            .focusable()
-            .padding(vertical = 12.dp, horizontal = 8.dp)
-    )
+private fun RenamePage(game: GameEntity, onSave: (String) -> Unit, onCancel: () -> Unit) {
+    var value by remember {
+        mutableStateOf(TextFieldValue(game.displayTitle, selection = TextRange(0, game.displayTitle.length)))
+    }
+    val field = remember { FocusRequester() }
+    val accent = LocalAccent.current
+    val canSave = value.text.isNotBlank()
+    val shape = RoundedCornerShape(14.dp)
+
+    GlassDialog(eyebrow = "Rename", title = game.displayTitle, subtitle = "File: ${game.filename}", onDismiss = onCancel) {
+        BasicTextField(
+            value = value,
+            onValueChange = { value = it },
+            singleLine = true,
+            textStyle = TextStyle(fontFamily = InterFontFamily, color = GlyphWhiteHigh, fontSize = 17.sp),
+            cursorBrush = SolidColor(accent),
+            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+            keyboardActions = KeyboardActions(onDone = { if (canSave) onSave(value.text) }),
+            modifier = Modifier
+                .fillMaxWidth()
+                .focusRequester(field)
+                .background(GlassFill, shape)
+                .border(1.dp, GlassBorder, shape)
+                .padding(horizontal = 14.dp, vertical = 14.dp)
+        )
+        Spacer(Modifier.height(16.dp))
+        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            PillButton(text = "CANCEL", onClick = onCancel)
+            PillButton(text = "SAVE", primary = true, enabled = canSave, onClick = { onSave(value.text) })
+        }
+        InitialFocus(field)
+    }
 }

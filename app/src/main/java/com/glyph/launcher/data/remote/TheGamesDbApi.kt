@@ -16,7 +16,8 @@ interface TheGamesDbApi {
     suspend fun getGamesByName(
         @Query("apikey") apiKey: String,
         @Query("name") name: String,
-        @Query("platform_id") platformId: Int? = null
+        // TheGamesDB's filter parameter is literally named "filter[platform]".
+        @Query("filter[platform]") platformId: Int? = null
     ): Response<TheGamesDbResponse>
 
     @GET("v1/Games/Images")

@@ -1,11 +1,15 @@
 package com.glyph.launcher.ui.setup
 
 import android.content.Context
+import android.content.Intent
 import android.net.Uri
+import android.provider.DocumentsContract
+import android.util.Log
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.glyph.launcher.data.repository.GameRepository
 import com.glyph.launcher.data.repository.ScrapingController
+import com.glyph.launcher.data.scanner.RomScanner
 import com.glyph.launcher.domain.model.EmulatorInfo
 import com.glyph.launcher.domain.model.Platform
 import com.glyph.launcher.util.EmulatorLauncher
@@ -13,6 +17,8 @@ import com.glyph.launcher.util.FolderMapping
 import com.glyph.launcher.util.PreferencesManager
 import dagger.hilt.android.lifecycle.HiltViewModel
 import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -20,9 +26,15 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import kotlinx.coroutines.Dispatchers
 import javax.inject.Inject
 
+/**
+ * First-run setup: add folders → scan → pick emulators for the systems that were found → done.
+ *
+ * Artwork is fetched in the background once setup finishes (if enabled), so setup never waits on
+ * the network. The old flow blocked on a "scraping" step that could hang forever if the
+ * scrape finished before the screen started watching it.
+ */
 @HiltViewModel
 class SetupViewModel @Inject constructor(
     @ApplicationContext private val context: Context,
@@ -31,51 +43,27 @@ class SetupViewModel @Inject constructor(
     private val scrapingController: ScrapingController
 ) : ViewModel() {
 
-    enum class Step {
-        WELCOME,
-        FOLDER_MANAGEMENT,
-        EMULATORS,
-        SCRAPER_API,
-        SCANNING,
-        SCAN_COMPLETE,
-        SCRAPING,
-        DONE
-    }
+    enum class Step { WELCOME, FOLDERS, SCANNING, EMULATORS, DONE }
 
-    /** Per-platform emulator state for setup: installed list + selected default. */
-    data class EmulatorStepState(
+    data class SystemChoice(
         val platform: Platform,
+        val gameCount: Int,
         val installed: List<EmulatorInfo>,
-        val preferredPackage: String?
+        val notInstalled: List<EmulatorInfo>,
+        val selected: String?
     )
 
-    data class ScanProgress(
-        val currentFolder: String,
-        val currentFile: String,
-        val scannedCount: Int
-    )
-
-    data class ScrapeProgress(
-        val current: Int,
-        val total: Int,
-        val currentTitle: String
-    )
+    data class ScanProgress(val folder: String = "", val file: String = "", val scanned: Int = 0)
 
     data class UiState(
         val step: Step = Step.WELCOME,
-        val folderMappings: List<FolderMapping> = emptyList(),
-        val emulatorSteps: List<EmulatorStepState> = emptyList(),
-        val defaultScraper: String = "thegamesdb",
-        val theGamesDbApiKey: String = "",
-        val rawgApiKey: String = "",
-        val mobyGamesApiKey: String = "",
-        val error: String? = null,
-        val scanProgress: ScanProgress? = null,
-        val totalDiscovered: Int = 0,
-        val scrapeProgress: ScrapeProgress? = null,
-        val showPlatformPicker: Boolean = false,
-        val pendingFolderName: String? = null,
-        val pendingFolderUri: String? = null
+        val folders: List<FolderMapping> = emptyList(),
+        val pendingFolder: Pair<String, String>? = null, // uri to name
+        val scan: ScanProgress = ScanProgress(),
+        val discovered: Int = 0,
+        val systems: List<SystemChoice> = emptyList(),
+        val autoScrape: Boolean = true,
+        val error: String? = null
     )
 
     private val _uiState = MutableStateFlow(UiState())
@@ -83,241 +71,135 @@ class SetupViewModel @Inject constructor(
 
     init {
         viewModelScope.launch {
-            preferencesManager.folderMappings.collect { mappings ->
-                _uiState.update { it.copy(folderMappings = mappings) }
-            }
+            preferencesManager.folderMappings.collect { f -> _uiState.update { it.copy(folders = f) } }
         }
         viewModelScope.launch {
-            var wasScraping = false
-            scrapingController.state.collect { s ->
-                _uiState.update { state ->
-                    state.copy(
-                        scrapeProgress = s.progress?.let { p ->
-                            ScrapeProgress(p.current, p.total, p.currentTitle)
-                        }
-                    )
-                }
-                if (wasScraping && !s.isScraping) {
-                    _uiState.update { it.copy(step = Step.DONE) }
-                    preferencesManager.setSetupComplete(true)
-                }
-                wasScraping = s.isScraping
-            }
+            preferencesManager.autoScrape.collect { on -> _uiState.update { it.copy(autoScrape = on) } }
         }
     }
 
-    fun nextFromWelcome() {
-        _uiState.update { it.copy(step = Step.FOLDER_MANAGEMENT) }
+    fun goTo(step: Step) {
+        _uiState.update { it.copy(step = step, error = null) }
     }
 
-    fun nextFromFolders() {
-        val mappings = _uiState.value.folderMappings
-        if (mappings.isEmpty()) {
-            _uiState.update { it.copy(error = "Add at least one folder") }
+    /** Back button: previous step, or false when already on the first one. */
+    fun back(): Boolean {
+        val previous = when (_uiState.value.step) {
+            Step.WELCOME -> return false
+            Step.FOLDERS -> Step.WELCOME
+            Step.SCANNING -> return true // can't go back mid-scan
+            Step.EMULATORS -> Step.FOLDERS
+            Step.DONE -> Step.EMULATORS
+        }
+        goTo(previous)
+        return true
+    }
+
+    // ── Folders ──────────────────────────────────────────────────────────────
+
+    fun onFolderPicked(uri: Uri) {
+        runCatching { context.contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION) }
+            .onFailure { Log.w(TAG, "No persistable permission for $uri", it) }
+        if (_uiState.value.folders.any { it.uri == uri.toString() }) {
+            _uiState.update { it.copy(error = "That folder is already added") }
             return
         }
-        _uiState.update { it.copy(error = null) }
-        loadEmulatorStepsAndGoToEmulators()
+        _uiState.update { it.copy(pendingFolder = uri.toString() to folderName(uri), error = null) }
     }
 
-    private fun loadEmulatorStepsAndGoToEmulators() {
-        viewModelScope.launch {
-            val mappings = _uiState.value.folderMappings
-            val platforms = mappings.map { it.platformTag }.distinct()
-            val steps = withContext(Dispatchers.IO) {
-                platforms.mapNotNull { tag ->
-                    val platform = Platform.fromTag(tag) ?: return@mapNotNull null
-                    val detection = EmulatorLauncher.detectInstalledEmulators(context, platform)
-                    val preferred = preferencesManager.getEmulatorPreference(tag).first()?.takeIf { it.isNotBlank() }
-                    EmulatorStepState(
-                        platform = platform,
-                        installed = detection.installed,
-                        preferredPackage = preferred
-                    )
-                }
-            }
-            _uiState.update {
-                it.copy(step = Step.EMULATORS, emulatorSteps = steps)
-            }
-        }
+    fun onSystemChosen(tag: String) {
+        val (uri, name) = _uiState.value.pendingFolder ?: return
+        _uiState.update { it.copy(pendingFolder = null) }
+        viewModelScope.launch { preferencesManager.addFolderMapping(FolderMapping(uri, tag, name)) }
     }
 
-    fun nextFromEmulators() {
-        loadScraperPrefsAndGoToScraperApi()
+    fun dismissSystemPicker() {
+        _uiState.update { it.copy(pendingFolder = null) }
     }
 
-    private fun loadScraperPrefsAndGoToScraperApi() {
-        viewModelScope.launch {
-            val defaultScraper = preferencesManager.defaultScraper.first()
-            val tgdb = preferencesManager.theGamesDbApiKey.first()
-            val rawg = preferencesManager.rawgApiKey.first()
-            val moby = preferencesManager.mobyGamesApiKey.first()
-            _uiState.update {
-                it.copy(
-                    step = Step.SCRAPER_API,
-                    defaultScraper = defaultScraper,
-                    theGamesDbApiKey = tgdb,
-                    rawgApiKey = rawg,
-                    mobyGamesApiKey = moby
-                )
-            }
-        }
+    fun removeFolder(mapping: FolderMapping) {
+        viewModelScope.launch { preferencesManager.removeFolderMapping(mapping.uri) }
     }
 
-    fun nextFromScraperApi() {
-        _uiState.update { it.copy(step = Step.SCANNING, error = null, scanProgress = ScanProgress("", "", 0)) }
-        startScanning()
-    }
+    // ── Scan ─────────────────────────────────────────────────────────────────
 
-    fun setEmulatorPreference(platformTag: String, packageName: String) {
-        viewModelScope.launch {
-            preferencesManager.setEmulatorPreference(platformTag, packageName)
-            _uiState.update { state ->
-                state.copy(
-                    emulatorSteps = state.emulatorSteps.map {
-                        if (it.platform.tag == platformTag) it.copy(preferredPackage = packageName) else it
-                    }
-                )
-            }
-        }
-    }
-
-    fun clearEmulatorPreference(platformTag: String) {
-        viewModelScope.launch {
-            preferencesManager.setEmulatorPreference(platformTag, "")
-            _uiState.update { state ->
-                state.copy(
-                    emulatorSteps = state.emulatorSteps.map {
-                        if (it.platform.tag == platformTag) it.copy(preferredPackage = null) else it
-                    }
-                )
-            }
-        }
-    }
-
-    fun setDefaultScraper(scraper: String) {
-        viewModelScope.launch {
-            preferencesManager.setDefaultScraper(scraper)
-            _uiState.update { it.copy(defaultScraper = scraper) }
-        }
-    }
-
-    fun updateTheGamesDbApiKey(value: String) {
-        _uiState.update { it.copy(theGamesDbApiKey = value) }
-    }
-
-    fun saveTheGamesDbApiKey() {
-        viewModelScope.launch {
-            preferencesManager.setTheGamesDbApiKey(_uiState.value.theGamesDbApiKey)
-        }
-    }
-
-    fun updateRawgApiKey(value: String) {
-        _uiState.update { it.copy(rawgApiKey = value) }
-    }
-
-    fun saveRawgApiKey() {
-        viewModelScope.launch {
-            preferencesManager.setRawgApiKey(_uiState.value.rawgApiKey)
-        }
-    }
-
-    fun updateMobyGamesApiKey(value: String) {
-        _uiState.update { it.copy(mobyGamesApiKey = value) }
-    }
-
-    fun saveMobyGamesApiKey() {
-        viewModelScope.launch {
-            preferencesManager.setMobyGamesApiKey(_uiState.value.mobyGamesApiKey)
-        }
-    }
-
-    fun onFolderPicked(uri: Uri, folderName: String) {
-        _uiState.update {
-            it.copy(
-                showPlatformPicker = true,
-                pendingFolderName = folderName,
-                pendingFolderUri = uri.toString(),
-                error = null
-            )
-        }
-    }
-
-    fun onPlatformChosen(platformTag: String) {
-        val uri = _uiState.value.pendingFolderUri ?: return
-        val folderName = _uiState.value.pendingFolderName ?: return
-        viewModelScope.launch {
-            preferencesManager.addFolderMapping(FolderMapping(uri, platformTag, folderName))
-            _uiState.update {
-                it.copy(
-                    showPlatformPicker = false,
-                    pendingFolderName = null,
-                    pendingFolderUri = null
-                )
-            }
-        }
-    }
-
-    fun dismissPlatformPicker() {
-        _uiState.update {
-            it.copy(showPlatformPicker = false, pendingFolderName = null, pendingFolderUri = null)
-        }
-    }
-
-    fun removeFolder(uri: String) {
-        viewModelScope.launch {
-            preferencesManager.removeFolderMapping(uri)
-        }
-    }
-
-    fun startScanning() {
-        val mappings = _uiState.value.folderMappings
-        if (mappings.isEmpty()) {
-            _uiState.update { it.copy(error = "Add at least one folder") }
+    fun startScan() {
+        val folders = _uiState.value.folders
+        if (folders.isEmpty()) {
+            _uiState.update { it.copy(error = "Add at least one folder first") }
             return
         }
-        _uiState.update {
-            it.copy(step = Step.SCANNING, error = null, scanProgress = ScanProgress("", "", 0))
-        }
+        _uiState.update { it.copy(step = Step.SCANNING, scan = ScanProgress(), error = null) }
         viewModelScope.launch {
-            var totalSoFar = 0
-            for (mapping in mappings) {
-                val platform = Platform.fromTag(mapping.platformTag)
-                val treeUri = Uri.parse(mapping.uri)
-                val result = withContext(Dispatchers.IO) {
-                    repository.scanDirectory(treeUri, platform, onProgress = { count, currentFile ->
-                        _uiState.update {
-                            it.copy(
-                                scanProgress = ScanProgress(
-                                    currentFolder = mapping.folderName,
-                                    currentFile = currentFile,
-                                    scannedCount = totalSoFar + count
-                                )
-                            )
-                        }
-                    })
+            var scannedBefore = 0
+            var discovered = 0
+            for (folder in folders) {
+                try {
+                    val result = repository.scanDirectory(Uri.parse(folder.uri), Platform.fromTag(folder.platformTag)) { scanned, file ->
+                        _uiState.update { it.copy(scan = ScanProgress(folder.folderName, file, scannedBefore + scanned)) }
+                    }
+                    scannedBefore += result.totalScanned
+                    discovered += result.discovered.size
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    Log.e(TAG, "Scan failed for ${folder.uri}", e)
                 }
-                totalSoFar += result.discovered.size
             }
-            _uiState.update {
-                it.copy(
-                    step = Step.SCAN_COMPLETE,
-                    totalDiscovered = totalSoFar,
-                    scanProgress = null
-                )
-            }
+            val total = repository.getGameCount()
+            _uiState.update { it.copy(discovered = total) }
+            loadSystems()
+            _uiState.update { it.copy(step = if (it.systems.isEmpty()) Step.DONE else Step.EMULATORS) }
         }
     }
 
-    fun startScraping() {
-        _uiState.update { it.copy(step = Step.SCRAPING) }
-        scrapingController.startScraping()
+    /** Emulator choices for the systems that actually have games. */
+    private suspend fun loadSystems() {
+        val counts = repository.getAllGames().first().groupingBy { it.platformTag }.eachCount()
+        val systems = withContext(Dispatchers.IO) {
+            counts.keys.mapNotNull(Platform::fromTag).sortedBy { it.ordinal }.map { platform ->
+                val detection = EmulatorLauncher.detectInstalledEmulators(context, platform)
+                val saved = preferencesManager.getEmulatorPreference(platform.tag).first()
+                // Pre-select the only installed emulator so most users can just press Next.
+                val selected = saved ?: detection.installed.singleOrNull()?.packageName
+                SystemChoice(platform, counts[platform.tag] ?: 0, detection.installed, detection.notInstalled, selected)
+            }
+        }
+        _uiState.update { it.copy(systems = systems) }
     }
 
-    fun skipScraping() {
+    fun refreshSystems() {
+        viewModelScope.launch { loadSystems() }
+    }
+
+    fun selectEmulator(platform: Platform, packageName: String?) {
+        _uiState.update { state ->
+            state.copy(systems = state.systems.map { if (it.platform == platform) it.copy(selected = packageName) else it })
+        }
+    }
+
+    fun setAutoScrape(enabled: Boolean) {
+        viewModelScope.launch { preferencesManager.setAutoScrape(enabled) }
+    }
+
+    /** Save emulator choices and finish. */
+    fun finish(onDone: () -> Unit) {
         viewModelScope.launch {
+            _uiState.value.systems.forEach { preferencesManager.setEmulatorPreference(it.platform.tag, it.selected) }
             preferencesManager.setSetupComplete(true)
-            _uiState.update { it.copy(step = Step.DONE) }
+            // Artwork downloads in the background (app scope), so the library opens right away.
+            if (_uiState.value.discovered > 0 && preferencesManager.autoScrape.first()) scrapingController.startScraping()
+            onDone()
         }
+    }
+
+    private fun folderName(uri: Uri): String {
+        val docId = runCatching { DocumentsContract.getTreeDocumentId(uri) }.getOrNull() ?: return "Folder"
+        return docId.substringAfterLast(':').substringAfterLast('/').ifBlank { "Storage root" }
+    }
+
+    companion object {
+        private const val TAG = "SetupViewModel"
+        val AUTO = RomScanner.AUTO_DETECT_TAG
     }
 }

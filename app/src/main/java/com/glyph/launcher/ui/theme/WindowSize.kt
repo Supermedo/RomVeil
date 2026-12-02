@@ -4,6 +4,7 @@ import android.content.res.Configuration
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
 import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.unit.dp
 
 /**
  * Simple window size classification for adaptive layouts.
@@ -44,3 +45,20 @@ fun rememberWindowSizeClass(): WindowSizeClass {
 fun isLandscape(): Boolean {
     return LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
 }
+
+/**
+ * True on Android TV (Shield, Chromecast, TV boxes). TVs may crop up to ~5% of each edge
+ * (overscan), so screens keep their buttons inside [TvSafeHorizontal] / [TvSafeVertical].
+ */
+@Composable
+fun rememberIsTv(): Boolean {
+    val configuration = LocalConfiguration.current
+    return remember(configuration.uiMode) {
+        (configuration.uiMode and android.content.res.Configuration.UI_MODE_TYPE_MASK) ==
+            android.content.res.Configuration.UI_MODE_TYPE_TELEVISION
+    }
+}
+
+/** Overscan-safe margins for TV: 5% of a 960 × 540 dp screen. */
+val TvSafeHorizontal = 48.dp
+val TvSafeVertical = 27.dp
