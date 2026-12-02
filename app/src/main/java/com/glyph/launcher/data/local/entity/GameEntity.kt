@@ -61,7 +61,15 @@ data class GameEntity(
     val rating: Float? = null,
 
     @ColumnInfo(name = "is_favorite")
-    val isFavorite: Boolean = false
+    val isFavorite: Boolean = false,
+
+    /** Game synopsis from the scraper (ScreenScraper). */
+    @ColumnInfo(name = "description")
+    val description: String? = null,
+
+    /** When the ROM was added to the library (epoch millis). Used for "Recently added" sorting. */
+    @ColumnInfo(name = "added_at", defaultValue = "0")
+    val addedAt: Long = System.currentTimeMillis()
 )
 
 enum class ScrapeStatus {

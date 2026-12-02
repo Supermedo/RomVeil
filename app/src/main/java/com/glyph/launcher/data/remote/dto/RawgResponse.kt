@@ -20,5 +20,13 @@ data class RawgGame(
     @SerialName("background_image")
     val backgroundImage: String? = null,
     @SerialName("rating")
-    val rating: Float? = null
+    val rating: Float? = null,
+    @SerialName("genres")
+    val genres: List<RawgNamed>? = null
+)
+
+@Serializable
+data class RawgNamed(
+    @SerialName("name")
+    val name: String? = null
 )

@@ -1,157 +1,167 @@
 package com.glyph.launcher.ui.main.components
 
-import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.Row
-import androidx.compose.material3.Icon
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Favorite
+import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.CompositingStrategy
+import androidx.compose.ui.graphics.TransformOrigin
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.compose.foundation.layout.size
 import com.glyph.launcher.data.local.entity.GameEntity
 import com.glyph.launcher.domain.model.Platform
-import com.glyph.launcher.ui.theme.*
+import com.glyph.launcher.ui.theme.GameMetadata
+import com.glyph.launcher.ui.theme.GlyphWhiteHigh
+import com.glyph.launcher.ui.theme.InterFontFamily
+import com.glyph.launcher.ui.theme.LocalAccent
+
+/** How far an item is from the selected one; drives size and opacity. */
+enum class ItemProximity { SELECTED, NEAR, FAR }
+
+private const val LONG_TITLE_CHARS = 22
+private const val ANIM_MS = 180
 
 /**
- * Visual state of a game list item based on its distance from the center.
- */
-enum class ItemProximity {
-    SELECTED,   // distance = 0 (center)
-    NEAR,       // distance = 1
-    FAR         // distance >= 2
-}
-
-/**
- * A single game item in the vertical list.
+ * One title in the dial list. The selected game is large and bold with an accent bar and a
+ * one-line summary; neighbours are smaller and fade out with distance.
  *
- * The item's visual weight (size, opacity, font weight) is determined by
- * its proximity to the center-selected position, creating a "dial" effect.
+ * [distance] is how many rows away the selection is; pass 3 for "3 or more" so rows far from
+ * the selection are not redrawn every time it moves.
+ *
+ * The size, fade and bar animations only change how the finished row is drawn (scale and
+ * alpha on a layer). Animating the font size itself would measure and lay out the text again
+ * on every frame, for several rows at once, each time the selection moves.
  */
 @Composable
 fun GameListItem(
     game: GameEntity,
     proximity: ItemProximity,
-    showMetadata: Boolean = false,
+    distance: Int,
     modifier: Modifier = Modifier
 ) {
-    val animSpec = tween<Float>(durationMillis = 200)
-    val colorAnimSpec = tween<androidx.compose.ui.graphics.Color>(durationMillis = 200)
+    val accent = LocalAccent.current
+    val selected = proximity == ItemProximity.SELECTED
 
-    // Only the selected item is prominent; NEAR/FAR are clearly secondary (no confusion)
-    val targetFontSize = when (proximity) {
-        ItemProximity.SELECTED -> 40f
-        ItemProximity.NEAR -> 22f
-        ItemProximity.FAR -> 18f
+    // Long titles ("The Legend of Zelda - A Link to the Past") wrap onto two slightly smaller
+    // lines when selected instead of being cut off; both still fit the 96dp row.
+    val longTitle = game.displayTitle.length > LONG_TITLE_CHARS
+    val fontSize = when (proximity) {
+        ItemProximity.SELECTED -> if (longTitle) 28f else 36f
+        ItemProximity.NEAR -> 21f
+        ItemProximity.FAR -> 17f
     }
-    val fontSize by animateFloatAsState(
-        targetValue = targetFontSize,
-        animationSpec = animSpec,
-        label = "item_font_size"
-    )
-
-    // Selected = full emphasis; others clearly dimmed so only one looks "chosen"
-    val targetColor = when (proximity) {
-        ItemProximity.SELECTED -> GlyphWhiteHigh
-        ItemProximity.NEAR -> Color.White.copy(alpha = 0.5f)
-        ItemProximity.FAR -> Color.White.copy(alpha = 0.3f)
+    // Fade further for items far from the selection.
+    val alpha = when (distance) {
+        0 -> 1f
+        1 -> 0.55f
+        2 -> 0.38f
+        else -> 0.26f
     }
-    val textColor by animateColorAsState(
-        targetValue = targetColor,
-        animationSpec = colorAnimSpec,
-        label = "item_color"
-    )
+    // Kept as State objects and read only inside graphicsLayer blocks: a new animation value
+    // then updates the layer without recomposing or re-measuring anything.
+    val shownSize = animateFloatAsState(fontSize, tween(ANIM_MS), label = "item_font_size")
+    val shownAlpha = animateFloatAsState(alpha, tween(ANIM_MS), label = "item_alpha")
+    val bar = animateFloatAsState(if (selected) 1f else 0f, tween(ANIM_MS), label = "bar")
 
-    val fontWeight = when (proximity) {
-        ItemProximity.SELECTED -> FontWeight.Bold
-        ItemProximity.NEAR -> FontWeight.Normal
-        ItemProximity.FAR -> FontWeight.Normal
-    }
-
-    val letterSpacing = when (proximity) {
-        ItemProximity.SELECTED -> (-0.5).sp
-        ItemProximity.NEAR -> 0.sp
-        ItemProximity.FAR -> 0.5.sp
-    }
-
-    Box(
-        modifier = modifier
-            .fillMaxWidth()
-            .padding(horizontal = 20.dp),
-        contentAlignment = Alignment.CenterStart
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        modifier = modifier.fillMaxWidth().padding(start = 28.dp, end = 12.dp)
     ) {
-        Column(modifier = Modifier.fillMaxWidth()) {
+        Box(
+            Modifier
+                .width(if (selected) 4.dp else 0.dp)
+                .height(44.dp)
+                .graphicsLayer {
+                    scaleY = bar.value
+                    this.alpha = bar.value
+                }
+                .background(accent, RoundedCornerShape(2.dp))
+        )
+        Spacer(Modifier.width(if (selected) 16.dp else 0.dp))
+
+        Column(modifier = Modifier.weight(1f)) {
             Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.graphicsLayer {
+                    // The text is already laid out at its final size; grow or shrink into it.
+                    val scale = shownSize.value / fontSize
+                    scaleX = scale
+                    scaleY = scale
+                    transformOrigin = TransformOrigin(0f, 0.5f)
+                    this.alpha = shownAlpha.value
+                    // Nothing in the row overlaps, so no off-screen buffer is needed to fade it.
+                    compositingStrategy = CompositingStrategy.ModulateAlpha
+                }
             ) {
                 if (game.isFavorite) {
                     Icon(
                         imageVector = Icons.Default.Favorite,
-                        contentDescription = "Favorite",
-                        tint = if (proximity == ItemProximity.SELECTED) GlyphAccent else textColor, // Use accent when selected
-                        modifier = Modifier
-                            .padding(end = 8.dp)
-                            .size(if (proximity == ItemProximity.SELECTED) 24.dp else 14.dp)
+                        contentDescription = "Favourite",
+                        tint = if (selected) accent else Color.White,
+                        modifier = Modifier.padding(end = 8.dp).size(if (selected) 20.dp else 12.dp)
                     )
                 }
                 Text(
                     text = game.displayTitle,
                     style = TextStyle(
                         fontFamily = InterFontFamily,
-                        fontWeight = fontWeight,
+                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
                         fontSize = fontSize.sp,
-                        letterSpacing = letterSpacing,
-                        color = textColor
+                        letterSpacing = if (selected) (-0.5).sp else 0.sp,
+                        lineHeight = (fontSize * 1.12f).sp,
+                        color = Color.White
                     ),
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f, fill = false)
+                    maxLines = if (selected && longTitle) 2 else 1,
+                    overflow = TextOverflow.Ellipsis
                 )
             }
 
-            // Metadata line — only visible for the selected item
-            if (showMetadata && proximity == ItemProximity.SELECTED) {
-                Spacer(modifier = Modifier.height(4.dp))
-
-                val metadataParts = buildList {
-                    game.releaseDate?.let { add(it) }
-                    val platformName = Platform.fromTag(game.platformTag)?.displayName
-                        ?: game.platformTag.uppercase()
-                    add(platformName)
-                    game.rating?.let { r ->
-                        add("%.1f ★".format(r.coerceIn(0f, 5f)))
-                    }
-                    game.developer?.let { add(it) }
-                    game.genre?.let { add(it) }
-                }
-
-                Row(modifier = Modifier.fillMaxWidth()) {
-                    Text(
-                        text = metadataParts.joinToString("  ·  ").uppercase(),
-                        style = GameMetadata,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f, fill = false)
-                    )
-                }
+            AnimatedVisibility(
+                visible = selected,
+                enter = fadeIn(tween(200)) + expandVertically(),
+                exit = fadeOut(tween(100)) + shrinkVertically()
+            ) {
+                Text(
+                    text = summaryLine(game),
+                    style = GameMetadata.copy(color = GlyphWhiteHigh.copy(alpha = 0.7f), fontSize = 12.sp),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.padding(top = 2.dp)
+                )
             }
         }
     }
 }
+
+private fun summaryLine(game: GameEntity): String = buildList {
+    add(Platform.fromTag(game.platformTag)?.shortLabel ?: game.platformTag.uppercase())
+    game.releaseDate?.take(4)?.let(::add)
+    game.genre?.let(::add)
+    if (game.playCount > 0) add("Played ${game.playCount}×")
+}.joinToString("  ·  ").uppercase()

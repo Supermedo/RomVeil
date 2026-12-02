@@ -1,48 +1,41 @@
 package com.glyph.launcher.ui.theme
 
-import android.app.Activity
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.SideEffect
-import androidx.compose.ui.graphics.toArgb
-import androidx.compose.ui.platform.LocalView
-import androidx.core.view.WindowCompat
+import androidx.compose.runtime.CompositionLocalProvider
 
 private val GlyphDarkColorScheme = darkColorScheme(
-    primary = GlyphWhiteHigh,
+    primary = GlyphBrand,
     onPrimary = GlyphBlack,
+    primaryContainer = GlyphSurfaceRaised,
+    onPrimaryContainer = GlyphWhiteHigh,
     secondary = GlyphAccent,
     onSecondary = GlyphBlack,
     tertiary = GlyphDimmed,
     background = GlyphBlack,
     onBackground = GlyphWhiteHigh,
-    surface = GlyphSurface,
+    surface = GlyphDarkSurface,
     onSurface = GlyphWhiteHigh,
-    surfaceVariant = GlyphDarkSurface,
+    surfaceVariant = GlyphSurface,
     onSurfaceVariant = GlyphWhiteMedium,
+    surfaceContainerHigh = GlyphSurface,
+    surfaceContainerHighest = GlyphSurfaceRaised,
     outline = GlyphWhiteLow,
+    outlineVariant = GlyphWhiteDisabled,
+    error = GlyphDanger,
 )
 
+/**
+ * App theme. Edge-to-edge and system-bar hiding are set up in MainActivity, so the theme
+ * no longer touches the deprecated window bar colours.
+ */
 @Composable
 fun GlyphTheme(content: @Composable () -> Unit) {
-    val view = LocalView.current
-
-    if (!view.isInEditMode) {
-        SideEffect {
-            val window = (view.context as Activity).window
-            window.statusBarColor = GlyphBlack.toArgb()
-            window.navigationBarColor = GlyphBlack.toArgb()
-            WindowCompat.getInsetsController(window, view).apply {
-                isAppearanceLightStatusBars = false
-                isAppearanceLightNavigationBars = false
-            }
-        }
-    }
-
     MaterialTheme(
         colorScheme = GlyphDarkColorScheme,
-        typography = GlyphTypography,
-        content = content
-    )
+        typography = GlyphTypography
+    ) {
+        CompositionLocalProvider(LocalAccent provides GlyphBrand, content = content)
+    }
 }

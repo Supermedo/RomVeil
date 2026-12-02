@@ -2,8 +2,6 @@ package com.glyph.launcher.di
 
 import android.content.Context
 import androidx.room.Room
-import androidx.room.migration.Migration
-import androidx.sqlite.db.SupportSQLiteDatabase
 import com.glyph.launcher.BuildConfig
 import com.glyph.launcher.data.local.GameDao
 import com.glyph.launcher.data.local.GlyphDatabase
@@ -19,7 +17,6 @@ import dagger.hilt.android.qualifiers.ApplicationContext
 import dagger.hilt.components.SingletonComponent
 import kotlinx.serialization.json.Json
 import javax.inject.Qualifier
-import kotlin.annotation.AnnotationRetention
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.logging.HttpLoggingInterceptor
@@ -62,12 +59,22 @@ object AppModule {
             .connectTimeout(30, TimeUnit.SECONDS)
             .readTimeout(60, TimeUnit.SECONDS)
             .writeTimeout(30, TimeUnit.SECONDS)
+            .addInterceptor { chain ->
+                // Identify ourselves politely; LibRetro and ScreenScraper both ask for this.
+                chain.proceed(
+                    chain.request().newBuilder()
+                        .header("User-Agent", "RomVeil/${BuildConfig.VERSION_NAME} (Android)")
+                        .build()
+                )
+            }
             .addInterceptor(
                 HttpLoggingInterceptor().apply {
+                    // BASIC, not BODY: bodies include downloaded cover images and API keys.
                     level = if (BuildConfig.DEBUG)
-                        HttpLoggingInterceptor.Level.BODY
+                        HttpLoggingInterceptor.Level.BASIC
                     else
                         HttpLoggingInterceptor.Level.NONE
+                    redactHeader("Authorization")
                 }
             )
             .build()
@@ -145,19 +152,6 @@ object AppModule {
         return retrofit.create(ScreenScraperApi::class.java)
     }
 
-    private val MIGRATION_1_2 = object : Migration(1, 2) {
-        override fun migrate(db: SupportSQLiteDatabase) {
-            db.execSQL("ALTER TABLE games ADD COLUMN rating REAL")
-        }
-    }
-
-    private val MIGRATION_2_3 = object : Migration(2, 3) {
-        override fun migrate(db: SupportSQLiteDatabase) {
-            // Room stores boolean as INTEGER (0 = false, 1 = true)
-            db.execSQL("ALTER TABLE games ADD COLUMN is_favorite INTEGER NOT NULL DEFAULT 0")
-        }
-    }
-
     @Provides
     @Singleton
     fun provideDatabase(@ApplicationContext context: Context): GlyphDatabase {
@@ -166,8 +160,10 @@ object AppModule {
             GlyphDatabase::class.java,
             "glyph_database"
         )
-            .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
-            .fallbackToDestructiveMigration()
+            .addMigrations(*GlyphDatabase.ALL_MIGRATIONS)
+            // Only wipe on downgrade (e.g. sideloading an older build). Upgrades always migrate,
+            // so a user's library, favourites and play history are never silently deleted.
+            .fallbackToDestructiveMigrationOnDowngrade()
             .build()
     }
 

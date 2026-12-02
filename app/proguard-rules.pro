@@ -30,3 +30,13 @@
 -keep class * extends androidx.room.RoomDatabase
 -keep @androidx.room.Entity class *
 -dontwarn androidx.room.paging.**
+
+# Compose 1.6 + Lifecycle 2.8: Lifecycle looks up Compose's LocalLifecycleOwner by name at
+# run time. Without this rule R8 renames it and every screen fails at start with
+# "CompositionLocal LocalLifecycleOwner not present". Can go once Compose is 1.7 or newer.
+-if public class androidx.compose.ui.platform.AndroidCompositionLocals_androidKt {
+    public static *** getLocalLifecycleOwner();
+}
+-keep public class androidx.compose.ui.platform.AndroidCompositionLocals_androidKt {
+    public static *** getLocalLifecycleOwner();
+}
